@@ -40,10 +40,10 @@ const Anthropic = require('@anthropic-ai/sdk');
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
 // ✅ FIXED: correct model string
-const MODEL = 'claude-sonnet-4-5';
+const MODEL = 'claude-sonnet-5-5';
 
 // ✅ FIXED: max output tokens — 4000 was too small for large JSON
-const MAX_TOKENS = 8192;
+const MAX_TOKENS = 16000;
 
 // ─── SHARED HELPER ────────────────────────────────────────────
 
@@ -507,6 +507,7 @@ async function analyzeRequirementsWithAI(requirementsText) {
     const response = await client.messages.create({
       model: MODEL,
       max_tokens: MAX_TOKENS,  // ✅ FIXED: was 4000
+      thinking: { type: 'between_tools' },
       system: systemPrompt,
       messages: [
         {
@@ -627,6 +628,7 @@ IMPORTANT: Return ONLY raw JSON starting with { — no markdown, no preamble.`;
     const response = await client.messages.create({
       model: MODEL,
       max_tokens: MAX_TOKENS,  // ✅ FIXED: was 4000
+      thinking: { type: 'between_tools' },
       system: systemPrompt,
       messages: [{ role: 'user', content: prompt }],
     });
@@ -742,6 +744,7 @@ async function analyzeCodeWithAI(sourceCode, language) {
     const response = await client.messages.create({
       model: MODEL,
       max_tokens: MAX_TOKENS,  // ✅ FIXED: was 4000
+      thinking: { type: 'between_tools' },
       system: systemPrompt,
       messages: [
         {
@@ -932,6 +935,7 @@ IMPORTANT: Return ONLY raw JSON starting with { — no markdown, no preamble.`;
     const response = await client.messages.create({
       model: MODEL,
       max_tokens: MAX_TOKENS,
+      thinking: { type: 'between_tools' },
       system: PHASE_MAPPING_PROMPT,
       messages: [{ role: 'user', content: prompt }],
     });

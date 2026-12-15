@@ -46,6 +46,7 @@ router.post('/', verifyToken, requireRole('org_admin'), async (req, res) => {
 
     const { email, role = 'employee', department } = req.body;
     if (!email) return res.status(400).json({ error: 'email is required' });
+    if (!['employee', 'user'].includes(role)) return res.status(400).json({ error: 'Invalid role' });
 
     // Cryptographically random 6-digit code — not Math.random() (predictable / lower entropy)
     const inviteCode = crypto.randomInt(100000, 999999).toString();

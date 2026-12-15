@@ -377,6 +377,16 @@ function analyzeThreatModel(components, designText = '') {
 
 const SAST_PATTERNS = [
   {
+    id:   'SQL-INJ-002',
+    name: 'SQL Injection Risk',
+    severity: 'Critical',
+    pattern: /(["'])(?:(?!\1).)*\b(SELECT\b.+\bFROM\b.+\bWHERE|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b(?:(?!\1).)*\1\s*\+\s*[A-Za-z_$(]/i,
+    category: 'Injection',
+    description: 'User input concatenated into a SQL query',
+    recommendation: 'Use parameterized queries. Never build SQL with string concatenation.',
+    owasp: 'A03:2021 - Injection',
+  },
+  {
     id:   'SQL-INJ-001',
     name: 'SQL Injection Risk',
     severity: 'Critical',

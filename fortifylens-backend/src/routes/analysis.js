@@ -33,6 +33,19 @@ const { sanitizeString } = require('../middleware/validate');
 const { FieldValue } = require('firebase-admin/firestore');
 const https = require('https');
 
+// ── Input validation helpers ───────────────────────────────────
+const MAX_INPUT_CHARS = 500000;
+const isText = v => typeof v === 'string' && v.length <= MAX_INPUT_CHARS;
+// Firestore document IDs: no slashes, so a client cannot redirect the path
+const isDocId = v => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v);
+const SUPPORTED_MANIFESTS = ['package.json', 'package-lock.json', 'requirements.txt', 'pom.xml',
+  'go.mod', 'go.sum', 'composer.json', 'Gemfile.lock'];
+
+router.param('projectId', (req, res, next, id) =>
+  isDocId(id) ? next() : res.status(400).json({ error: 'Invalid projectId' }));
+router.param('versionId', (req, res, next, id) =>
+  isDocId(id) ? next() : res.status(400).json({ error: 'Invalid versionId' }));
+
 // ── OSV API helper ─────────────────────────────────────────────
 function osvQuery(packages) {
   return new Promise((resolve) => {
@@ -58,18 +71,18 @@ function osvQuery(packages) {
         try { resolve(JSON.parse(data)); }
         catch (e) {
           console.error('[dep-scan] OSV parse error:', e.message);
-          resolve({ results: [] });
+          resolve(null);
         }
       });
     });
     req.on('error', (e) => {
       console.error('[dep-scan] OSV request error:', e.message);
-      resolve({ results: [] });
+      resolve(null);
     });
     req.setTimeout(15000, () => {
       console.warn('[dep-scan] OSV timed out');
       req.destroy();
-      resolve({ results: [] });
+      resolve(null);
     });
     req.write(body);
     req.end();
@@ -104,6 +117,16 @@ function parseDependencies(content, filename) {
         const match = line.match(/^([^\s]+)\s+v([^\s]+)/);
         if (match) deps.push({ name: match[1], version: match[2], ecosystem: 'Go' });
       });
+    } else if (filename.endsWith('composer.json')) {
+      const json = JSON.parse(content);
+      for (const [name, version] of Object.entries({ ...json.require, ...json['require-dev'] })) {
+        const v = String(version).match(/\d+(\.\d+)*/)?.[0];
+        if (name.includes('/') && v) deps.push({ name, version: v, ecosystem: 'Packagist' });
+      }
+    } else if (filename.endsWith('Gemfile.lock')) {
+      for (const m of content.matchAll(/^ {4}([\w.-]+) \((\d[\w.-]*)\)\r?$/gm)) {
+        deps.push({ name: m[1], version: m[2], ecosystem: 'RubyGems' });
+      }
     }
   } catch {}
   return deps.slice(0, 100); // OSV batch limit
@@ -114,7 +137,7 @@ function osvGetVuln(vulnId) {
   return new Promise((resolve) => {
     const options = {
       hostname: 'api.osv.dev',
-      path: `/v1/vulns/${vulnId}`,
+      path: `/v1/vulns/${encodeURIComponent(vulnId)}`,
       method: 'GET',
       headers: { 'Content-Type': 'application/json' },
     };
@@ -226,7 +249,13 @@ async function saveToVersion(orgId, projectId, phase, phaseData, userId, userEma
 /**
  * POST /api/analysis/requirements
  */
-router.post('/requirements', verifyToken, async (req, res) => {
+// Reject path-like IDs sent in request bodies
+const checkBodyIds = (req, res, next) =>
+  ['projectId', 'vulnId', 'assignToUid', 'notificationId']
+    .every(k => !req.body?.[k] || isDocId(req.body[k]))
+    ? next() : res.status(400).json({ error: 'Invalid ID' });
+
+router.post('/requirements', verifyToken, checkBodyIds, async (req, res) => {
   try {
     const {
       projectId,
@@ -240,7 +269,15 @@ router.post('/requirements', verifyToken, async (req, res) => {
       codeSnippet    = '',
     } = req.body;
 
+    if (!isText(requirementsText) || !isText(codeSnippet) || !Array.isArray(compliance)) {
+      return res.status(400).json({ error: 'Invalid requirements input' });
+    }
+
     const sanitizedText = sanitizeString(requirementsText || codeSnippet, 10000);
+    const hasControl = [authentication, sensitiveData, encryption, dataStorage, thirdPartyAPIs].some(Boolean);
+    if (!sanitizedText.trim() && !hasControl && compliance.length === 0) {
+      return res.status(400).json({ error: 'Requirements input is required' });
+    }
     let result = null;
 
     if (sanitizedText.trim()) {
@@ -354,9 +391,13 @@ router.post('/requirements', verifyToken, async (req, res) => {
 /**
  * POST /api/analysis/threats
  */
-router.post('/threats', verifyToken, async (req, res) => {
+router.post('/threats', verifyToken, checkBodyIds, async (req, res) => {
   try {
     const { projectId, components = [], designCode = '' } = req.body;
+
+    if (!isText(designCode) || (components && !Array.isArray(components))) {
+      return res.status(400).json({ error: 'Invalid design input' });
+    }
 
     if (!components || components.length === 0) {
       const autoComponents = [];
@@ -463,11 +504,11 @@ router.post('/threats', verifyToken, async (req, res) => {
 /**
  * POST /api/analysis/code
  */
-router.post('/code', verifyTokenOrApiKey, async (req, res) => {
+router.post('/code', verifyTokenOrApiKey, checkBodyIds, async (req, res) => {
   try {
     const { projectId, sourceCode = '', language = 'javascript' } = req.body;
 
-    if (!sourceCode.trim()) {
+    if (!isText(sourceCode) || !sourceCode.trim()) {
       return res.status(400).json({ error: 'sourceCode is required' });
     }
 
@@ -580,12 +621,12 @@ router.post('/code', verifyTokenOrApiKey, async (req, res) => {
 /**
  * POST /api/analysis/ai-proxy
  */
-router.post('/ai-proxy', verifyToken, async (req, res) => {
+router.post('/ai-proxy', verifyToken, checkBodyIds, async (req, res) => {
   try {
     const { type, content, language = 'javascript', isOrgProject, orgId: bodyOrgId, projectId } = req.body;
 
     if (type === 'code') {
-      if (!content?.trim()) {
+      if (!isText(content) || !content.trim()) {
         return res.status(400).json({ error: 'content is required' });
       }
 
@@ -698,7 +739,8 @@ router.post('/ai-proxy', verifyToken, async (req, res) => {
  */
 router.get('/versions/:projectId', verifyToken, async (req, res) => {
   try {
-    const orgId = req.user.orgId || req.query.orgId;
+    const orgId = req.user.role === 'superadmin' && isDocId(req.query.orgId)
+      ? req.query.orgId : req.user.orgId;
     if (!orgId) return res.status(400).json({ error: 'No orgId found' });
 
     const versionsSnap = await db
@@ -722,7 +764,8 @@ router.get('/versions/:projectId', verifyToken, async (req, res) => {
  */
 router.get('/versions/:projectId/:versionId', verifyToken, async (req, res) => {
   try {
-    const orgId = req.user.orgId || req.query.orgId;
+    const orgId = req.user.role === 'superadmin' && isDocId(req.query.orgId)
+      ? req.query.orgId : req.user.orgId;
     if (!orgId) return res.status(400).json({ error: 'No orgId found' });
 
     const versionRef = db
@@ -761,7 +804,7 @@ router.get('/versions/:projectId/:versionId', verifyToken, async (req, res) => {
  * At least one phase result must be provided.
  * Saves result to Firestore history if projectId provided.
  */
-router.post('/phase-mapping', verifyToken, async (req, res) => {
+router.post('/phase-mapping', verifyToken, checkBodyIds, async (req, res) => {
   try {
     const { projectId, requirementResult, threatResult, codeResult, pipelineResult, requirementsText } = req.body;
 
@@ -920,11 +963,16 @@ router.post('/phase-mapping', verifyToken, async (req, res) => {
  * Body: { content: string, filename: string, projectId?: string }
  * Accepts the raw text content of package.json / requirements.txt / pom.xml / go.mod
  */
-router.post('/dependencies', verifyTokenOrApiKey, async (req, res) => {
+router.post('/dependencies', verifyTokenOrApiKey, checkBodyIds, async (req, res) => {
   try {
     const { content, filename, projectId } = req.body;
     if (!content || !filename) {
       return res.status(400).json({ error: 'content and filename are required' });
+    }
+
+    if (!isText(content) || typeof filename !== 'string' || filename.length > 255 ||
+        !SUPPORTED_MANIFESTS.some(f => filename.endsWith(f))) {
+      return res.status(400).json({ error: `Unsupported input. Supported files: ${SUPPORTED_MANIFESTS.join(', ')}` });
     }
 
     const deps = parseDependencies(content, filename);
@@ -939,7 +987,20 @@ router.post('/dependencies', verifyTokenOrApiKey, async (req, res) => {
     }));
 
     const osvData = await osvQuery(packages);
-    const results = osvData.results || [];
+    if (!Array.isArray(osvData?.results)) {
+      return res.status(502).json({ error: 'Vulnerability database unavailable. Please retry.' });
+    }
+    const results = osvData.results;
+
+    // querybatch returns only IDs: fetch full records (severity, summary, fix), 10 at a time
+    const ids = [...new Set(results.flatMap(r => (r.vulns || []).map(v => v.id)))];
+    const details = new Map();
+    for (let i = 0; i < ids.length; i += 10) {
+      await Promise.all(ids.slice(i, i + 10).map(async id => {
+        const detail = await osvGetVuln(id);
+        if (detail?.id === id) details.set(id, detail);
+      }));
+    }
 
     // Build raw list with deduplication key = package:vulnId
     const seen = new Set();
@@ -948,12 +1009,15 @@ router.post('/dependencies', verifyTokenOrApiKey, async (req, res) => {
     results.forEach((result, i) => {
       const dep = deps[i];
       if (!dep || !result.vulns?.length) return;
-      result.vulns.forEach(vuln => {
+      result.vulns.forEach(found => {
+        const vuln = details.get(found.id) || found;
         const dedupKey = `${dep.name}:${vuln.id}`;
         if (seen.has(dedupKey)) return;
         seen.add(dedupKey);
 
-        const cvssScore = vuln.severity?.[0]?.score ?? null;
+        // OSV usually gives a CVSS vector string here, not a number
+        const rawScore = vuln.severity?.[0]?.score;
+        const cvssScore = typeof rawScore === 'number' ? rawScore : null;
         let severity = 'Medium';
         if (cvssScore !== null) {
           if (cvssScore >= 9.0)      severity = 'Critical';
@@ -969,7 +1033,7 @@ router.post('/dependencies', verifyTokenOrApiKey, async (req, res) => {
         }
 
         let fixedIn = null;
-        for (const aff of vuln.affected || []) {
+        for (const aff of (vuln.affected || []).filter(x => !x.package || x.package.name === dep.name)) {
           for (const range of aff.ranges || []) {
             for (const event of range.events || []) {
               if (event.fixed) { fixedIn = event.fixed; break; }
@@ -998,17 +1062,6 @@ router.post('/dependencies', verifyTokenOrApiKey, async (req, res) => {
         });
       });
     });
-
-    // Fetch summaries for vulns that still have null summary (up to 10 to avoid rate limit)
-    const missingIdx = rawVulns.map((v, i) => (!v.summary ? i : -1)).filter(i => i >= 0).slice(0, 10);
-    await Promise.all(missingIdx.map(async (i) => {
-      const detail = await osvGetVuln(rawVulns[i].id);
-      if (detail) {
-        rawVulns[i].summary = detail.summary || detail.details?.slice(0, 300) || `Vulnerability in ${rawVulns[i].package}`;
-      } else {
-        rawVulns[i].summary = `Known vulnerability in ${rawVulns[i].package} ${rawVulns[i].version} — see advisory for details`;
-      }
-    }));
 
     // Fill remaining nulls with generic message
     rawVulns.forEach(v => {
@@ -1110,7 +1163,7 @@ router.post('/dependencies', verifyTokenOrApiKey, async (req, res) => {
  * Body: { content: string, filename: string, projectId?: string }
  * Scans CI/CD configuration files for security misconfigurations
  */
-router.post('/pipeline-config', verifyTokenOrApiKey, async (req, res) => {
+router.post('/pipeline-config', verifyTokenOrApiKey, checkBodyIds, async (req, res) => {
   try {
     const { content, filename, projectId } = req.body;
     if (!content || !filename) {
@@ -1118,6 +1171,9 @@ router.post('/pipeline-config', verifyTokenOrApiKey, async (req, res) => {
     }
 
     // Validate filename is a supported CI/CD config file
+    if (!isText(content) || typeof filename !== 'string') {
+      return res.status(400).json({ error: 'Invalid pipeline input' });
+    }
     const lowerFilename = filename.toLowerCase();
     const isSupported = lowerFilename.endsWith('.yml') || lowerFilename.endsWith('.yaml') ||
       lowerFilename.includes('dockerfile') || lowerFilename.includes('docker-compose');
@@ -1193,13 +1249,16 @@ router.post('/pipeline-config', verifyTokenOrApiKey, async (req, res) => {
  * POST /api/analysis/assign-vulnerability
  * Org admin assigns a vulnerability to a team member
  */
-router.post('/assign-vulnerability', verifyToken, async (req, res) => {
+router.post('/assign-vulnerability', verifyToken, checkBodyIds, async (req, res) => {
   try {
     const { projectId, vulnId, assignToUid, note } = req.body;
     const orgId = req.user?.orgId;
     if (!orgId) return res.status(403).json({ error: 'No org context' });
     if (!projectId || !vulnId || !assignToUid) {
       return res.status(400).json({ error: 'projectId, vulnId and assignToUid required' });
+    }
+    if (!['org_admin', 'superadmin'].includes(req.user.role)) {
+      return res.status(403).json({ error: 'Only org admin can assign vulnerabilities' });
     }
 
     const vulnRef = db.collection('organizations').doc(orgId)
@@ -1214,6 +1273,10 @@ router.post('/assign-vulnerability', verifyToken, async (req, res) => {
     const assigneeName = assigneeSnap.exists
       ? (assigneeSnap.data().fullName || assigneeSnap.data().email)
       : assignToUid;
+
+    if (!assigneeSnap.exists || assigneeSnap.data().orgId !== orgId) {
+      return res.status(403).json({ error: 'Assignee must belong to your organization' });
+    }
 
     await vulnRef.update({
       assignedTo:     assignToUid,
@@ -1257,12 +1320,15 @@ router.post('/assign-vulnerability', verifyToken, async (req, res) => {
  * Org admin or team lead approves a submitted phase — marks it 'completed'
  * and triggers progress recalculation.
  */
-router.post('/approve-phase', verifyToken, async (req, res) => {
+router.post('/approve-phase', verifyToken, checkBodyIds, async (req, res) => {
   try {
     const { projectId, phase } = req.body;
     const orgId = req.user?.orgId;
     if (!orgId) return res.status(403).json({ error: 'No org context' });
     if (!projectId || !phase) return res.status(400).json({ error: 'projectId and phase required' });
+    if (!SDLC_PHASES.includes(phase)) return res.status(400).json({ error: 'Invalid phase' });
+    const project = await db.collection('organizations').doc(orgId).collection('projects').doc(projectId).get();
+    if (!project.exists) return res.status(404).json({ error: 'Project not found' });
 
     // Only org_admin or team lead can approve
     if (req.user.role !== 'org_admin' && req.user.role !== 'superadmin') {
@@ -1301,12 +1367,15 @@ router.post('/approve-phase', verifyToken, async (req, res) => {
  * Org admin or team lead rejects a submitted phase — sets it back to 'needs-revision'
  * with a reason, so the employee knows to redo it.
  */
-router.post('/reject-phase', verifyToken, async (req, res) => {
+router.post('/reject-phase', verifyToken, checkBodyIds, async (req, res) => {
   try {
     const { projectId, phase, reason } = req.body;
     const orgId = req.user?.orgId;
     if (!orgId) return res.status(403).json({ error: 'No org context' });
     if (!projectId || !phase) return res.status(400).json({ error: 'projectId and phase required' });
+    if (!SDLC_PHASES.includes(phase)) return res.status(400).json({ error: 'Invalid phase' });
+    const project = await db.collection('organizations').doc(orgId).collection('projects').doc(projectId).get();
+    if (!project.exists) return res.status(404).json({ error: 'Project not found' });
 
     if (req.user.role !== 'org_admin' && req.user.role !== 'superadmin') {
       const teamsSnap = await db.collection('organizations').doc(orgId).collection('teams')
@@ -1412,9 +1481,10 @@ router.get('/phase-status/:projectId', verifyToken, async (req, res) => {
 /**
  * POST /api/analysis/mark-notification-read
  */
-router.post('/mark-notification-read', verifyToken, async (req, res) => {
+router.post('/mark-notification-read', verifyToken, checkBodyIds, async (req, res) => {
   try {
     const { notificationId } = req.body;
+    if (!notificationId) return res.status(400).json({ error: 'notificationId required' });
     await db.collection('users').doc(req.user.uid)
       .collection('notifications').doc(notificationId)
       .update({ read: true });
